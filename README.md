@@ -125,6 +125,13 @@ Settings. Send the key as `Authorization: Bearer <key>`.
 | `POST /api/tabs` with `{"url": "<Songsterr link>"}` | Starts making a Guitar Pro file of the song, returns its `id` |
 | `GET /api/tabs/{id}` | `converting`, `done` or `failed`; when done, a `report` of what went into the file |
 | `GET /api/tabs/{id}/file` | The `.gp` |
+| `GET /api/tabs/search?q=…` | Songsterr songs as `{"results": [{id, title, artist, part, format}]}` |
+| `GET /api/tabs/download?id=…` | A result's `.gp`: `202` with `Retry-After` until it's ready, then the file |
+
+Another app's custom service takes the search and download routes as they are: Settings shows
+each one's full address under **Connect other apps**. The tab search takes `q` (title and artist),
+or `title` and `artist`, and makes one search on Songsterr; each result is a whole song with every
+track, and its `part` says which instruments are in it.
 
 ### Guitar Pro files from Songsterr
 

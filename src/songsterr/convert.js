@@ -1,7 +1,7 @@
 // Songsterr's song data -> a Guitar Pro 7 file, written by alphaTab's Gp7Exporter.
 //
-// Rippy runs this in QuickJS (src/songsterr.rs) after shims.js and vendor/alphatab/alphaTab.min.js, the
-// alphaTab build Riffalong ships. It defines one function:
+// Rippy runs this in QuickJS (src/songsterr.rs) after shims.js and vendor/alphatab/alphaTab.min.js
+// (alphaTab 1.8.4). It defines one function:
 //
 //   songsterrToGp(metaJson, partsJson) -> { gp: Uint8Array, report: string (JSON) }
 //

@@ -118,6 +118,25 @@ impl Executor {
         )
     }
 
+    /// Saves everything under `folder`, without reading or writing the folders saved in Settings.
+    #[cfg(test)]
+    pub fn in_folder(folder: &Path) -> Self {
+        Self {
+            yt_dlp_path: String::new(),
+            ffmpeg_path: String::new(),
+            js_runtime: None,
+            preferred_audio_format: "mp3".to_string(),
+            preferred_video_format: "mp4".to_string(),
+            folders: Arc::new(RwLock::new(Folders {
+                audio: folder.join("audio"),
+                video: folder.join("video"),
+                tabs: None,
+            })),
+            default_tabs_folder: folder.join("tabs"),
+            workspace_folder: folder.join("workspace"),
+        }
+    }
+
     /// The folder this kind of file goes to.
     pub fn folder(&self, kind: impl Into<Folder>) -> PathBuf {
         let folders = self.folders.read().unwrap();

@@ -13,10 +13,13 @@
 //! POST /api/tabs                    {"url": "<Songsterr link>"} makes a Guitar Pro file of it
 //! GET  /api/tabs/{id}               {"status": "converting" | "done" | "failed", …}
 //! GET  /api/tabs/{id}/file          the .gp
+//! GET  /api/tabs/search?q=…         Songsterr songs as {"results": [{id, title, artist, part, format}]}
+//! GET  /api/tabs/download?id=…      a result's .gp: 202 with Retry-After until it's ready, then the file
 //!
-//! The two /api/audio routes follow the search and download contract that other apps speak, such
-//! as Riffalong's custom services (riffalong-ios docs/SERVICES.md). The tabs routes take an
-//! optional `revision` (a Songsterr revision id) and otherwise use the song's latest.
+//! The /api/audio routes and the /api/tabs search and download follow the connector contract that
+//! other apps' custom services speak: a search, a download that answers 202 until the file is
+//! ready, the same key, and errors as {"error": "…"}. The other tabs routes take an optional
+//! `revision` (a Songsterr revision id) and otherwise use the song's latest.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -76,6 +79,7 @@ pub fn start(tokio: &tokio::runtime::Handle, youtube: RustyPipe, executor: Execu
         audio: Mutex::new(HashMap::new()),
         songsterr: Songsterr::new(),
         tabs: Mutex::new(HashMap::new()),
+        tab_songs: Mutex::new(HashMap::new()),
     });
 
     let listener = match bind(&address) {
@@ -117,6 +121,8 @@ struct ApiState {
     audio: Mutex<HashMap<String, String>>,
     songsterr: Songsterr,
     tabs: Mutex<HashMap<String, TabJob>>,
+    /// Songsterr song id → tab id, for /api/tabs/download. Lock it before `tabs`.
+    tab_songs: Mutex<HashMap<u64, String>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -159,6 +165,8 @@ fn router(state: Arc<ApiState>) -> Router {
         .route("/api/audio/search", get(audio_search))
         .route("/api/audio/download", get(audio_download))
         .route("/api/tabs/song", get(tab_song))
+        .route("/api/tabs/search", get(tab_search))
+        .route("/api/tabs/download", get(tab_download))
         .route("/api/tabs", post(start_tab))
         .route("/api/tabs/{id}", get(tab_status))
         .route("/api/tabs/{id}/file", get(tab_file))
@@ -348,7 +356,7 @@ async fn audio_download(
             .and_then(|id| state.downloads.lock().unwrap().get(id).cloned());
         match current {
             Some(Download::Done { path, .. }) if path.exists() => path,
-            Some(Download::Downloading) => return not_ready(),
+            Some(Download::Downloading) => return not_ready("downloading"),
             Some(Download::Failed { error: message }) => {
                 audio.remove(&query.id);
                 return error(StatusCode::BAD_GATEWAY, &message);
@@ -358,16 +366,16 @@ async fn audio_download(
                 let link = format!("https://www.youtube.com/watch?v={}", query.id);
                 let id = spawn_download(&state, Media::Audio, link);
                 audio.insert(query.id, id);
-                return not_ready();
+                return not_ready("downloading");
             }
         }
     };
     serve_file(&path).await
 }
 
-fn not_ready() -> Response {
-    let mut response =
-        (StatusCode::ACCEPTED, Json(json!({ "status": "downloading" }))).into_response();
+/// 202 with Retry-After, for the contract's downloads that aren't ready yet.
+fn not_ready(status: &str) -> Response {
+    let mut response = (StatusCode::ACCEPTED, Json(json!({ "status": status }))).into_response();
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
@@ -424,13 +432,28 @@ async fn start_tab(State(state): State<Arc<ApiState>>, Json(request): Json<TabQu
     let Some(song) = songsterr::song_id(&request.url) else {
         return error(StatusCode::BAD_REQUEST, NOT_A_SONGSTERR_LINK);
     };
+    let id = spawn_tab(&state, song, request.revision);
+    // The latest revision is what /api/tabs/download serves, so it can use this one.
+    if request.revision.is_none() {
+        state.tab_songs.lock().unwrap().insert(song, id.clone());
+    }
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "id": id, "status": "converting" })),
+    )
+        .into_response()
+}
+
+/// Converts a Songsterr song in the background, saves it to the tabs folder, and returns the tab's
+/// id. Conversions take turns (see `songsterr::convert`).
+fn spawn_tab(state: &Arc<ApiState>, song: u64, revision: Option<u64>) -> String {
     let id = Uuid::new_v4().simple().to_string();
     state.tabs.lock().unwrap().insert(id.clone(), TabJob::Converting);
 
     let job = state.clone();
     let job_id = id.clone();
     tokio::spawn(async move {
-        let result = match job.songsterr.tab(song, request.revision).await {
+        let result = match job.songsterr.tab(song, revision).await {
             Ok(tab) => songsterr::save(&tab, &job.executor.folder(Folder::Tabs))
                 .await
                 .map(|path| (path, tab)),
@@ -451,11 +474,102 @@ async fn start_tab(State(state): State<Arc<ApiState>>, Json(request): Json<TabQu
         };
         job.tabs.lock().unwrap().insert(job_id, done);
     });
-    (
-        StatusCode::ACCEPTED,
-        Json(json!({ "id": id, "status": "converting" })),
-    )
-        .into_response()
+    id
+}
+
+#[derive(Deserialize)]
+struct TabSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+}
+
+/// One result of /api/tabs/search, in the contract's shape.
+#[derive(Serialize)]
+struct TabResult {
+    id: String,
+    title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    artist: String,
+    part: String,
+    format: &'static str,
+}
+
+/// Songsterr songs for a title and artist. Each result is a whole song with every track, so
+/// `part` says which instruments are in it. Songsterr gives no ratings.
+async fn tab_search(State(state): State<Arc<ApiState>>, Query(query): Query<TabSearchQuery>) -> Response {
+    // `q` is "<title> <artist>"; a client that sends only `title` and `artist` gets the same search.
+    let words = match query.q.trim() {
+        "" => format!("{} {}", query.title.trim(), query.artist.trim()),
+        q => q.to_string(),
+    };
+    let words = words.trim();
+    if words.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "Add a search with ?q=");
+    }
+    match state.songsterr.search(words).await {
+        Ok(songs) => {
+            let results: Vec<TabResult> = songs
+                .into_iter()
+                .map(|song| TabResult {
+                    id: song.song_id.to_string(),
+                    title: song.title,
+                    artist: song.artist,
+                    part: song.parts,
+                    format: "gp",
+                })
+                .collect();
+            Json(json!({ "results": results })).into_response()
+        }
+        Err(err) => {
+            eprintln!("API Songsterr search failed: {err:#}");
+            error(StatusCode::BAD_GATEWAY, "Couldn't search Songsterr")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TabDownloadQuery {
+    id: String,
+}
+
+/// A search result's Guitar Pro file: starts converting the song, or joins the conversion already
+/// running or done, and answers 202 with Retry-After until it's ready, then the .gp. A failed
+/// conversion answers 502 once; asking again starts over.
+async fn tab_download(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<TabDownloadQuery>,
+) -> Response {
+    let Some(song) = songsterr::song_id(&query.id) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "id must be a song id from /api/tabs/search",
+        );
+    };
+    let path = {
+        let mut songs = state.tab_songs.lock().unwrap();
+        let current = songs
+            .get(&song)
+            .and_then(|id| state.tabs.lock().unwrap().get(id).cloned());
+        match current {
+            Some(TabJob::Done { path, .. }) if path.exists() => path,
+            Some(TabJob::Converting) => return not_ready("converting"),
+            Some(TabJob::Failed { error: message }) => {
+                songs.remove(&song);
+                return error(StatusCode::BAD_GATEWAY, &message);
+            }
+            // Not asked for yet, or the file was moved since.
+            _ => {
+                let id = spawn_tab(&state, song, None);
+                songs.insert(song, id);
+                return not_ready("converting");
+            }
+        }
+    };
+    serve_file(&path).await
 }
 
 async fn tab_status(State(state): State<Arc<ApiState>>, Path(id): Path<String>) -> Response {
@@ -489,7 +603,7 @@ async fn serve_file(path: &std::path::Path) -> Response {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
+        HeaderValue::from_static(content_type(path)),
     );
     // `filename` for clients that only read plain ASCII names, `filename*` for the real one.
     let name = file_name(path);
@@ -504,6 +618,17 @@ async fn serve_file(path: &std::path::Path) -> Response {
         headers.insert(header::CONTENT_DISPOSITION, disposition);
     }
     response
+}
+
+/// Guitar Pro files say what they are; anything else goes as plain bytes, named by its file name.
+fn content_type(path: &std::path::Path) -> &'static str {
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("gp" | "gpx" | "gp5" | "gp4" | "gp3") => "application/x-guitar-pro",
+        _ => "application/octet-stream",
+    }
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -566,4 +691,177 @@ fn lan_ip() -> Option<String> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:80").ok()?;
     Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "test-key";
+
+    /// Rippy's API on a free local port, saving into `folder`. Returns its address and state.
+    async fn serve(folder: &std::path::Path) -> (String, Arc<ApiState>) {
+        let state = Arc::new(ApiState {
+            key: KEY.to_string(),
+            youtube: RustyPipe::builder().no_storage().no_reporter().build().unwrap(),
+            executor: Executor::in_folder(folder),
+            downloads: Mutex::new(HashMap::new()),
+            audio: Mutex::new(HashMap::new()),
+            songsterr: Songsterr::new(),
+            tabs: Mutex::new(HashMap::new()),
+            tab_songs: Mutex::new(HashMap::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (address, state)
+    }
+
+    fn get(url: String) -> reqwest::RequestBuilder {
+        reqwest::Client::new().get(url).bearer_auth(KEY)
+    }
+
+    async fn error_of(response: reqwest::Response) -> String {
+        let body: serde_json::Value = response.json().await.unwrap();
+        body["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn scratch() -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("rippy-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[tokio::test]
+    async fn tab_routes_need_the_key() {
+        let folder = scratch();
+        let (address, _) = serve(&folder).await;
+        let client = reqwest::Client::new();
+        for route in ["/api/tabs/search?q=test", "/api/tabs/download?id=2"] {
+            let none = client.get(format!("{address}{route}")).send().await.unwrap();
+            assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
+            let wrong = client
+                .get(format!("{address}{route}"))
+                .bearer_auth("wrong")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(error_of(wrong).await, "Missing or wrong API key");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[tokio::test]
+    async fn tab_routes_check_what_they_are_given() {
+        let folder = scratch();
+        let (address, _) = serve(&folder).await;
+        for query in ["", "?q=%20", "?title=&artist="] {
+            let response = get(format!("{address}/api/tabs/search{query}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+            assert_eq!(error_of(response).await, "Add a search with ?q=");
+        }
+        for id in ["", "0", "abc", "https://example.com/a/wsa/oasis-wonderwall-tab-s2"] {
+            let response = get(format!("{address}/api/tabs/download?id={id}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{id}");
+            assert_eq!(error_of(response).await, "id must be a song id from /api/tabs/search");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// While a song converts, the download answers 202; then it's the file; a failure is reported
+    /// once and forgotten.
+    #[tokio::test]
+    async fn tab_download_waits_for_the_file() {
+        let folder = scratch();
+        let (address, state) = serve(&folder).await;
+        let download = || get(format!("{address}/api/tabs/download?id=2")).send();
+        state.tab_songs.lock().unwrap().insert(2, "job".to_string());
+
+        state.tabs.lock().unwrap().insert("job".to_string(), TabJob::Converting);
+        let waiting = download().await.unwrap();
+        assert_eq!(waiting.status(), StatusCode::ACCEPTED);
+        assert_eq!(waiting.headers()[header::RETRY_AFTER], "3");
+        let body: serde_json::Value = waiting.json().await.unwrap();
+        assert_eq!(body["status"], "converting");
+
+        let path = folder.join("Oasis - Wonderwall.gp");
+        std::fs::write(&path, b"PK\x03\x04 a Guitar Pro file").unwrap();
+        state.tabs.lock().unwrap().insert(
+            "job".to_string(),
+            TabJob::Done {
+                file: "Oasis - Wonderwall.gp".to_string(),
+                path,
+                report: json!({}),
+            },
+        );
+        let done = download().await.unwrap();
+        assert_eq!(done.status(), StatusCode::OK);
+        assert_eq!(done.headers()[header::CONTENT_TYPE], "application/x-guitar-pro");
+        assert_eq!(
+            done.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"Oasis - Wonderwall.gp\"; filename*=UTF-8''Oasis%20-%20Wonderwall.gp"
+        );
+        assert_eq!(done.bytes().await.unwrap().as_ref(), b"PK\x03\x04 a Guitar Pro file");
+
+        state.tabs.lock().unwrap().insert(
+            "job".to_string(),
+            TabJob::Failed {
+                error: "Songsterr has no tab for this song".to_string(),
+            },
+        );
+        let failed = download().await.unwrap();
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(error_of(failed).await, "Songsterr has no tab for this song");
+        assert!(state.tab_songs.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn names_guitar_pro_files() {
+        assert_eq!(content_type(std::path::Path::new("a/Song.gp")), "application/x-guitar-pro");
+        assert_eq!(content_type(std::path::Path::new("Song.GP5")), "application/x-guitar-pro");
+        assert_eq!(content_type(std::path::Path::new("Song.mp3")), "application/octet-stream");
+        assert_eq!(content_type(std::path::Path::new("Song")), "application/octet-stream");
+    }
+
+    /// Searches Songsterr for Wonderwall and downloads the first result's .gp, as another app would:
+    /// `cargo test -- --ignored songsterr`.
+    #[tokio::test]
+    #[ignore = "uses the network"]
+    async fn songsterr_tab_search_then_download() {
+        let folder = scratch();
+        let (address, _) = serve(&folder).await;
+        let search = get(format!(
+            "{address}/api/tabs/search?q=Wonderwall%20Oasis&title=Wonderwall&artist=Oasis"
+        ))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(search.status(), StatusCode::OK);
+        let body: serde_json::Value = search.json().await.unwrap();
+        let first = &body["results"][0];
+        assert_eq!(first["id"], "2");
+        assert_eq!(first["title"], "Wonderwall");
+        assert_eq!(first["artist"], "Oasis");
+        assert_eq!(first["format"], "gp");
+
+        let url = format!("{address}/api/tabs/download?id={}", first["id"].as_str().unwrap());
+        let mut tries = 0;
+        let file = loop {
+            let response = get(url.clone()).send().await.unwrap();
+            if response.status() == StatusCode::OK {
+                break response.bytes().await.unwrap();
+            }
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            tries += 1;
+            assert!(tries < 40, "no file after two minutes");
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        };
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(file.as_ref())).unwrap();
+        assert!(zip.by_name("Content/score.gpif").is_ok());
+        assert!(folder.join("tabs").join("Oasis - Wonderwall.gp").exists());
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }

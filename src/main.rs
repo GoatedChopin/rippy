@@ -689,9 +689,33 @@ impl Render for Settings {
                     .gap_3()
                     .child(heading("Connect other apps"))
                     .map(|section| match &self.connection.address {
-                        Ok(address) => {
-                            section.child(Self::field("address", "Address", address.clone(), cx))
-                        }
+                        // What another app's custom service asks for, ready to paste.
+                        Ok(address) => section
+                            .child(Self::field("address", "Address", address.clone(), cx))
+                            .child(Self::field(
+                                "search-url",
+                                "Search URL",
+                                format!("{address}/api/audio/search"),
+                                cx,
+                            ))
+                            .child(Self::field(
+                                "download-url",
+                                "Download URL",
+                                format!("{address}/api/audio/download"),
+                                cx,
+                            ))
+                            .child(Self::field(
+                                "tab-search-url",
+                                "Tab search URL",
+                                format!("{address}/api/tabs/search"),
+                                cx,
+                            ))
+                            .child(Self::field(
+                                "tab-download-url",
+                                "Tab download URL",
+                                format!("{address}/api/tabs/download"),
+                                cx,
+                            )),
                         Err(problem) => section.child(
                             div()
                                 .text_sm()

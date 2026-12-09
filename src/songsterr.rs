@@ -2,6 +2,8 @@
 //!
 //! Songsterr's web player reads these, with no sign-in:
 //!
+//! - `https://www.songsterr.com/api/songs?pattern={words}&size={n}`: songs whose title or artist
+//!   match, each with its tracks. One request per search; Rippy never pages through the catalogue.
 //! - `https://www.songsterr.com/api/meta/{song}[/{revision}]`: the song, its latest (or given)
 //!   revision, tracks and YouTube videos
 //! - `https://dqsljvtekg760.cloudfront.net/{song}/{revision}/{image}/{track}.json`: one track's
@@ -9,7 +11,7 @@
 //! - `https://www.songsterr.com/api/video-points/{song}/{revision}/list`: for each video, the time
 //!   in seconds where each bar starts
 //!
-//! The .gp is written by alphaTab (vendor/alphatab, the build Riffalong ships) running in QuickJS,
+//! The .gp is written by alphaTab (vendor/alphatab, alphaTab 1.8.4) running in QuickJS,
 //! the JavaScript engine rustypipe already brings along. `songsterr/convert.js` builds the score,
 //! writes it, reads the file back and compares every note.
 
@@ -31,6 +33,8 @@ const CDN: &str = "https://dqsljvtekg760.cloudfront.net";
 const DRUMS: u64 = 1024;
 /// Track files fetched at once, about what Songsterr's own player asks for.
 const PARALLEL_FETCHES: usize = 4;
+/// Results asked for in one search; other apps show about this many.
+const SEARCH_RESULTS: usize = 25;
 
 const SHIMS: &str = include_str!("songsterr/shims.js");
 const ALPHATAB: &str = include_str!("../vendor/alphatab/alphaTab.min.js");
@@ -107,6 +111,16 @@ pub struct Tab {
     pub report: Value,
 }
 
+/// A song Songsterr's search found. Its tab is the whole song, every track in one file.
+#[derive(Debug, PartialEq)]
+pub struct Found {
+    pub song_id: u64,
+    pub title: String,
+    pub artist: String,
+    /// What the file holds, like "Guitar, bass, drums · 14 tracks".
+    pub parts: String,
+}
+
 #[derive(Clone)]
 pub struct Songsterr {
     client: reqwest::Client,
@@ -120,6 +134,28 @@ impl Songsterr {
             .build()
             .unwrap_or_default();
         Self { client }
+    }
+
+    /// Songs whose title or artist match `words`, in Songsterr's order. One request and no
+    /// retries, so a search never adds up to more than that.
+    pub async fn search(&self, words: &str) -> anyhow::Result<Vec<Found>> {
+        let mut url = reqwest::Url::parse(&format!("{API}/api/songs"))?;
+        url.query_pairs_mut()
+            .append_pair("pattern", words)
+            .append_pair("size", &SEARCH_RESULTS.to_string());
+        let response = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            let text: String = text.chars().take(300).collect();
+            bail!("Songsterr's search answered {status}: {text}");
+        }
+        Ok(found(&serde_json::from_str(&text)?))
     }
 
     pub async fn song(&self, song: u64, revision: Option<u64>) -> anyhow::Result<Song> {
@@ -254,6 +290,60 @@ impl Songsterr {
                 bail!("{retry} for {url}");
             }
             tokio::time::sleep(Duration::from_millis(1500 * attempt)).await;
+        }
+    }
+}
+
+/// The songs in Songsterr's search answer that have a tab to convert. A song with no tracks has
+/// only a page on Songsterr, and its junk tabs go last.
+fn found(answer: &Value) -> Vec<Found> {
+    let mut songs: Vec<(bool, Found)> = answer
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|song| song["hasPlayer"].as_bool() != Some(false))
+        .filter_map(|song| {
+            let tracks = song["tracks"].as_array().filter(|tracks| !tracks.is_empty())?;
+            let found = Found {
+                song_id: song["songId"].as_u64().filter(|&id| id > 0)?,
+                title: Some(string(song, "title")).filter(|title| !title.is_empty())?,
+                artist: string(song, "artist"),
+                parts: parts(tracks),
+            };
+            Some((song["isJunk"].as_bool().unwrap_or(false), found))
+        })
+        .collect();
+    songs.sort_by_key(|(junk, _)| *junk);
+    songs.into_iter().map(|(_, found)| found).collect()
+}
+
+/// "Guitar, bass, drums · 14 tracks": the instruments people look for, then how many tracks.
+fn parts(tracks: &[Value]) -> String {
+    let has = |instruments: &dyn Fn(u64) -> bool| {
+        tracks
+            .iter()
+            .any(|track| track["instrumentId"].as_u64().is_some_and(instruments))
+    };
+    // General MIDI programs 24-31 are guitars and 32-39 basses; Songsterr gives drums 1024.
+    let kinds: Vec<&str> = [
+        ("guitar", has(&|id| (24..=31).contains(&id))),
+        ("bass", has(&|id| (32..=39).contains(&id))),
+        ("drums", has(&|id| id == DRUMS)),
+    ]
+    .into_iter()
+    .filter_map(|(kind, found)| found.then_some(kind))
+    .collect();
+    let count = match tracks.len() {
+        1 => "1 track".to_string(),
+        count => format!("{count} tracks"),
+    };
+    match kinds.join(", ") {
+        kinds if kinds.is_empty() => count,
+        kinds => {
+            let mut kinds = kinds.chars();
+            let first = kinds.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+            format!("{first}{} · {count}", kinds.as_str())
         }
     }
 }
@@ -428,6 +518,45 @@ mod tests {
         assert_eq!(file_name(" - "), "Songsterr tab");
     }
 
+    /// Songsterr's answer to `/api/songs?pattern=wonderwall oasis`, cut down.
+    #[test]
+    fn reads_the_search() {
+        let answer = json!([
+            { "songId": 2, "artist": "Oasis", "title": "Wonderwall", "hasPlayer": true, "isJunk": false,
+              "tracks": [
+                  { "instrumentId": 67, "instrument": "Baritone Sax", "name": "Liam Gallagher | Lead Vocals" },
+                  { "instrumentId": 25, "instrument": "Acoustic Guitar (steel)", "name": "Rhythm Guitar" },
+                  { "instrumentId": 34, "instrument": "Electric Bass (pick)", "name": "Bass" },
+                  { "instrumentId": 1024, "instrument": "Drums", "name": "Drums" },
+              ] },
+            { "songId": 7, "artist": "Someone", "title": "Wonderwall (Junk)", "hasPlayer": true, "isJunk": true,
+              "tracks": [{ "instrumentId": 25 }] },
+            // Songsterr has a page for this one but no tab.
+            { "songId": 231809, "artist": "Oasis", "title": "Wonderwall Acoustic", "hasPlayer": false, "isJunk": false,
+              "tracks": [] },
+            { "songId": 402823, "artist": "Oasis", "title": "Wonderwall (Fingerstyle)", "hasPlayer": true,
+              "tracks": [{ "instrumentId": 25, "name": "Steel Guitar" }] },
+            { "songId": 441296, "artist": "", "title": "Wonderwall (String)", "tracks": [{ "instrumentId": 48 }, { "instrumentId": 42 }] },
+            { "songId": 9, "title": "", "tracks": [{ "instrumentId": 25 }] },
+        ]);
+        let found = |song_id: u64, title: &str, artist: &str, parts: &str| Found {
+            song_id,
+            title: title.into(),
+            artist: artist.into(),
+            parts: parts.into(),
+        };
+        assert_eq!(
+            super::found(&answer),
+            [
+                found(2, "Wonderwall", "Oasis", "Guitar, bass, drums · 4 tracks"),
+                found(402823, "Wonderwall (Fingerstyle)", "Oasis", "Guitar · 1 track"),
+                found(441296, "Wonderwall (String)", "", "2 tracks"),
+                found(7, "Wonderwall (Junk)", "Someone", "Guitar · 1 track"),
+            ]
+        );
+        assert!(super::found(&json!({ "error": "no" })).is_empty());
+    }
+
     #[test]
     fn patches_alphatab() {
         let uses = |source: &str| source.matches(".CompressionMethodDeflate").count();
@@ -507,5 +636,15 @@ mod tests {
         let tab = songsterr.tab(2, None).await.unwrap();
         assert_eq!(tab.file_name, "Oasis - Wonderwall.gp");
         assert_eq!(tab.report["notes"], tab.report["matched"]);
+    }
+
+    /// One search on Songsterr: `cargo test -- --ignored songsterr`.
+    #[tokio::test]
+    #[ignore = "uses the network"]
+    async fn songsterr_search() {
+        let found = Songsterr::new().search("wonderwall oasis").await.unwrap();
+        assert!(found.len() <= SEARCH_RESULTS);
+        assert_eq!((found[0].song_id, found[0].title.as_str()), (2, "Wonderwall"));
+        assert_eq!(found[0].artist, "Oasis");
     }
 }
